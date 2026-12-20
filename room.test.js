@@ -145,3 +145,14 @@ test('browser origin allowlist requires an exact match',()=>{
     assert.equal(originAllowed(origin,'server.test'),false);
   }
 });
+
+test('local Wi-Fi hosting accepts only same-host HTTP via explicit opt-in',()=>{
+  const h='192.168.10.11:8080', origin='http://'+h;
+  assert.equal(originAllowed(origin,h),false);
+  assert.equal(originAllowed(origin,h,[],true),true);
+  assert.equal(originAllowed(origin,h,[],'true'),false);
+  for(const other of [
+    'http://192.168.10.11','http://192.168.10.111:8080','https://192.168.10.11:8000',
+    'http://test@'+h,'http://localhost:8080',origin+'/city','file://'+h
+  ]) assert.equal(originAllowed(other,h,[],true),false);
+});

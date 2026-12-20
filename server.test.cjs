@@ -94,7 +94,7 @@ test('only the game and public occupancy are served', async t => {
     assert.equal(response.status, 404)
     assert.ok(!(await response.text()).includes(expected))
   }
-  assert.deepEqual(await health(), { ok: true, players: 0, limit: 30 })
+  assert.deepEqual(await health(), { ok: true, players: 0, limit: 30, links: 1 })
 })
 
 test('untrusted origins and extra profile fields cannot enter the city', async t => {
@@ -152,4 +152,94 @@ test('motion and emotes reach peers, blocking hides both sides but not bystander
   }
   one.send({ ...motion, x: 18 })
   await third.state(list => list.length === 3 && list.some(row => row[0] === one.id && row[3] === 18))
+})
+
+test('real sockets share a bus, a shift and distinct plots without changing old player packets', async t => {
+  const { join } = await fixture(t)
+  const [driver,rider,helper] = await Promise.all([join(),join(),join()])
+  assert.equal(rider.links,1)
+  const row = (pkt,p) => pkt.rows.find(r => r.id === p.id)
+  driver.send({op:'offer',kind:'bus',job:5,aux:[42,0]})
+  driver.send({op:'plot',plot:2,home:2})
+  await helper.wait('links',pkt => row(pkt,driver)?.home === 2)
+  helper.send({op:'plot',plot:2,home:1})
+  await helper.wait('notice',pkt => pkt.code === 'plotBusy')
+  helper.send({op:'plot',plot:18,home:1})
+  rider.send({op:'ask',mode:'seat',id:driver.id})
+  helper.send({op:'ask',mode:'team',id:driver.id})
+  for (const [mode,client] of [['seat',rider],['team',helper]]) {
+    await driver.wait('ask',pkt => pkt.mode===mode && pkt.id===client.id)
+    driver.send({op:'answer',mode,id:client.id,yes:true})
+  }
+  const roster = await helper.wait('links',pkt =>
+    row(pkt,rider)?.seat===driver.id && row(pkt,helper)?.team===driver.id)
+  assert.equal(row(roster,helper).plot,18)
+  assert.deepEqual(row(roster,driver).aux,[42,0])
+  await helper.state(list => list.length===3 && list.some(s => s[0]===rider.id && s[8]===-2))
+  helper.send({op:'assist'})
+  await driver.wait('links',pkt => row(pkt,helper)?.assisted)
+  driver.send({op:'finish'})
+  assert.deepEqual(await helper.wait('bonus'),{op:'bonus',amount:25,job:5})
+  rider.discard()
+  driver.close()
+  await driver.wait('closed')
+  const released = await rider.wait('links',pkt => !row(pkt,driver))
+  assert.equal(row(released,rider).seat,0)
+  assert.equal(row(released,helper).team,0)
+  assert.equal(row(released,helper).plot,18)
+  await rider.state(list => list.some(s => s[0]===rider.id && s[8]===-1))
+})
+
+test('real sockets board a flight in orbit and relay the crew to another rocket', async t => {
+  const {join} = await fixture(t)
+  const [captain,guest,other] = await Promise.all([join(),join(),join()])
+  const link = (packet,p) => packet.rows.find(r => r.id===p.id)
+  const fly = (p,aux) => p.send({op:'offer',kind:'rocket',job:10,aux})
+  const position = (body,x) => [4,body,0,x,25,0.73,0,0,1]
+  captain.send({...motion,type:-2})
+  other.send({...motion,type:-2})
+  guest.send(motion)
+  fly(captain,[2,0,0])
+  fly(other,position(21,2))
+  await guest.wait('links',pkt => link(pkt,captain)?.aux[0]===2 && link(pkt,other)?.aux[1]===21)
+  guest.send({op:'ask',mode:'seat',id:captain.id})
+  await captain.wait('ask',pkt => pkt.id===guest.id)
+  captain.send({op:'answer',mode:'seat',id:guest.id,yes:true})
+  await guest.wait('links',pkt => link(pkt,guest)?.seat===captain.id)
+  fly(captain,position(21,9))
+  await guest.wait('links',pkt => link(pkt,captain)?.aux[0]===4)
+  guest.send({op:'offer',kind:'',job:0,aux:position(21,15)})
+  const crew = await other.wait('links',pkt => link(pkt,guest)?.aux[3]===15)
+  assert.deepEqual(link(crew,guest).aux,position(21,15))
+  assert.deepEqual(link(crew,captain).aux,position(21,9))
+  assert.deepEqual(link(crew,other).aux,position(21,2))
+  fly(other,[2,0,1])
+  fly(captain,position(22,3))
+  const orbit = await other.wait('links',pkt =>
+    link(pkt,other)?.aux[0]===2 && link(pkt,captain)?.aux[1]===22)
+  assert.deepEqual(link(orbit,guest).aux,[4,22,0])
+  assert.equal(link(orbit,guest).seat,captain.id)
+})
+
+test('GAME_HTML can select the LAN index without exposing its directory', async t => {
+  const old = process.env.GAME_HTML
+  process.env.GAME_HTML = __filename
+  let server
+  try { server=createCityServer() }
+  finally {
+    if (old===undefined) delete process.env.GAME_HTML
+    else process.env.GAME_HTML=old
+  }
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(async () => {
+    const closed=once(server,'close')
+    server.close()
+    server.closeAllConnections()
+    await closed
+  })
+  const base='http://127.0.0.1:'+server.address().port
+  const html=await fetch(base+'/index.html')
+  assert.equal(await html.text(),readFileSync(__filename,'utf8'))
+  assert.equal((await fetch(base+'/server.cjs')).status,404)
 })

@@ -4,10 +4,11 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const {WebSocketServer, WebSocket} = require('ws');
-const {CityRoom, CITY_LIMIT, MAX_FRAME, TICK_MS, originAllowed} = require('./city-room.js');
+const {CityRoom, CITY_LIMIT, LINKS_VERSION, MAX_FRAME, TICK_MS, originAllowed} = require('./city-room.js');
 
 function createCityServer({
-  gameFile = process.env.GAME_FILE || path.join(__dirname,'public','index.html'),
+  gameFile = process.env.GAME_HTML || process.env.GAME_FILE || path.join(__dirname,'public','index.html'),
+  allowLan = process.env.ALLOW_LAN === '1',
   origins = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean),
   onReport = event => console.warn(JSON.stringify({event:'city-report', ...event}))
 } = {}) {
@@ -25,7 +26,7 @@ function createCityServer({
     const problem = (status,text,headers) => reply(status, 'text/plain; charset=utf-8', text, headers);
     if (req.method !== 'GET' && req.method !== 'HEAD') return problem(405,'GET only',{Allow:'GET, HEAD'});
     if (route === '/health') return reply(200,'application/json',JSON.stringify(
-      {ok:true, players:room.size, limit:CITY_LIMIT}));
+      {ok:true, players:room.size, limit:CITY_LIMIT, links:LINKS_VERSION}));
     if (game && (route === '/' || route === '/index.html'))
       return reply(200,'text/html; charset=utf-8',game);
     if (route === '/city') return problem(426,'WebSocket required',{Upgrade:'websocket'});
@@ -41,7 +42,7 @@ function createCityServer({
       socket.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
     }
     if (req.url !== '/city') return reject('404 Not Found');
-    if (!originAllowed(req.headers.origin,req.headers.host,origins)) return reject('403 Forbidden');
+    if (!originAllowed(req.headers.origin,req.headers.host,origins,allowLan)) return reject('403 Forbidden');
     sockets.handleUpgrade(req,socket,head,ws => {
       ws.on('error',() => ws.terminate());
       const peer = room.open({
@@ -81,7 +82,7 @@ function createCityServer({
 module.exports = {createCityServer};
 if (require.main === module) {
   const server = createCityServer();
-  const host = process.env.HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
+  const host = process.env.HOST || (process.env.PORT || process.env.ALLOW_LAN === '1' ? '0.0.0.0' : '127.0.0.1');
   const port = Number(process.env.PORT || 8080);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw Error('Invalid PORT');
   server.listen(port,host,() => console.log('Harbour City listening on ' + host + ':' + server.address().port));

@@ -1,6 +1,6 @@
 // Optional single-process Deno host. One process must own the whole city.
 // deno run --allow-net=127.0.0.1:8080 deno.js
-import { CityRoom, CITY_LIMIT, TICK_MS, originAllowed } from './city-room.js';
+import { CityRoom, CITY_LIMIT, LINKS_VERSION, TICK_MS, originAllowed } from './city-room.js';
 
 export function denoCity({origins = []} = {}) {
   const room = new CityRoom({onReport: event => console.warn('city-report', event)});
@@ -17,7 +17,7 @@ export function denoCity({origins = []} = {}) {
   return request => {
     const {pathname, host, search} = new URL(request.url);
     if (request.method !== 'GET') return new Response(null, {status:405});
-    if (pathname === '/health') return Response.json({ok:true,players:room.size,limit:CITY_LIMIT},
+    if (pathname === '/health') return Response.json({ok:true,players:room.size,limit:CITY_LIMIT,links:LINKS_VERSION},
       {headers:{'Cache-Control':'no-store'}});
     if (pathname !== '/city' || search) return new Response(null, {status:404});
     if (!originAllowed(request.headers.get('origin'),host,origins)) return new Response(null,{status:403});
