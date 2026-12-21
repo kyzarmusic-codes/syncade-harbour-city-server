@@ -25,8 +25,8 @@ async function fixture(t) {
   const origin = 'http://127.0.0.1:' + server.address().port
   const url = origin.replace('http:', 'ws:') + '/city'
 
-  function connect(join = player, from = gameOrigin) {
-    const socket = new WebSocket(url, { origin: from })
+  function connect(join = player, from = gameOrigin, query = '') {
+    const socket = new WebSocket(url + query, { origin: from })
     clients.add(socket)
     // Keep messages that arrived before the test began to wait for them.
     const packets = []
@@ -94,7 +94,7 @@ test('only the game and public occupancy are served', async t => {
     assert.equal(response.status, 404)
     assert.ok(!(await response.text()).includes(expected))
   }
-  assert.deepEqual(await health(), { ok: true, players: 0, limit: 30, links: 1 })
+  assert.deepEqual(await health(), { ok: true, players: 0, limit: 30, capacity: 150, rooms: [0,0,0,0,0], links: 1, sports: 1 })
 })
 
 test('untrusted origins and extra profile fields cannot enter the city', async t => {
@@ -116,7 +116,7 @@ test('30 simultaneous players get unique identities, the 31st can retry a freed 
   const snapshot = await crowd[0].state(rows => rows.length === 30)
   assert.deepEqual(new Set(snapshot.map(row => row[0])), new Set(crowd.map(c => c.id)))
   assert.equal((await health()).players, 30)
-  const extra = connect()
+  const extra = connect(player, gameOrigin, '?room=1')
   await extra.wait('full')
   await extra.wait('closed')
   assert.equal((await health()).players, 30)
