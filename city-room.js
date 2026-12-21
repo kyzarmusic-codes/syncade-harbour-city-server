@@ -1,5 +1,5 @@
 // This room owns presence, shared seats, work teams and temporary plot claims.
-// Client profiles, balances and inventory contents never cross this protocol.
+// A public avatar is one bounded number. Private save data stays on the device.
 // All durations below are milliseconds.
 export const CITY_LIMIT = 30;
 export const CITY_SEED = 76372;
@@ -60,6 +60,7 @@ function reject(transport, reason) {
   close(transport, full ? 4001 : 4002, reason);
 }
 
+import {Games} from './games.js'
 export class CityRoom {
   constructor({now = Date.now, onReport = () => {}} = {}) {
     this.now = now;
@@ -67,6 +68,7 @@ export class CityRoom {
     this.connections = new Set();
     this.members = new Map();
     this.nextId = 1;
+    this.games = new Games(this);
     this.dirty = false;
     this.linksDirty = false;
     this.train = 0;
@@ -83,7 +85,7 @@ export class CityRoom {
     const peer = {
       transport, id:0, opened:now, active:now, pinged:now,
       tokens:45, refill:now, said:-Infinity, reported:-Infinity,
-      hidden:new Set(), last:'', lastLinks:'',
+      hidden:new Set(), last:'', lastLinks:'', look:2,
       asked:{seat:-Infinity,team:-Infinity}, rewarded:-Infinity, requests:{seat:null, team:null}
     };
     this.connections.add(peer);
@@ -92,6 +94,7 @@ export class CityRoom {
 
   leave(peer) {
     if (!this.connections.delete(peer) || !peer.id) return;
+    this.games.leave(peer);
     this.retire(peer, 'seat');
     this.retire(peer, 'team');
     this.members.delete(peer.id);
@@ -169,6 +172,7 @@ export class CityRoom {
     if (count(m) !== 4 || typeof m.kind !== 'string' || !Object.hasOwn(SEATS,m.kind) ||
         !integer(m.job,31) || !Array.isArray(m.aux) || m.aux.length > 10 ||
         !m.aux.every(n => number(n,-1e6,1e6))) return this.fail(peer,'offer');
+    if (peer.match && (m.kind||m.job)) return this.notice(peer,'busy');
     const l = peer.link;
     if ((m.kind && l.seat) || (m.job && l.team)) return this.notice(peer,'busy');
     if (m.kind === 'train' && this.train && this.train !== peer.id)
@@ -202,6 +206,7 @@ export class CityRoom {
 
   conflict(guest, host, mode) {
     if (!host || host === guest || guest.hidden.has(host.id)) return 'unavailable';
+    if (guest.match || host.match) return 'busy';
     const ride = mode === 'seat';
     if (!(ride ? host.link.kind : host.link.job)) return 'unavailable';
     if (guest.link[mode] || (ride ? guest.link.kind : guest.link.job)) return 'busy';
@@ -338,10 +343,19 @@ export class CityRoom {
       this.members.set(peer.id, peer);
       this.dirty = this.linksDirty = true;
       this.send(peer, JSON.stringify({op:'welcome', id:peer.id, name, color:m.color,
-        seed:CITY_SEED, limit:CITY_LIMIT, links:LINKS_VERSION}));
+        seed:CITY_SEED, limit:CITY_LIMIT, links:LINKS_VERSION, sports:1, avatars:1}));
       return;
     }
     switch (m.op) {
+      // 8 tones x 6 cuts x 8 hair colours x 2 builds x 4 outfits.
+      case 'look':
+        if (count(m) !== 2 || !integer(m.code,3071)) return this.fail(peer,'look');
+        if (peer.look !== m.code) {
+          peer.look = m.code;
+          this.dirty = true;
+        }
+        return;
+      case 'match': return this.games.command(peer,m);
       case 'offer': return this.offer(peer,m);
       case 'ask': return this.ask(peer,m);
       case 'answer': return this.answer(peer,m);
@@ -374,6 +388,7 @@ export class CityRoom {
         const target = this.members.get(m.id);
         if (!target || target === peer) return; // Player might have just left.
         if (!peer.hidden.has(m.id)) {
+          if(peer.match&&peer.match===target.match)this.games.leave(peer,true);
           peer.hidden.add(target.id);
           target.hidden.add(peer.id);
           for (const mode of ['seat','team']) {
@@ -423,6 +438,7 @@ export class CityRoom {
         try { peer.transport.ping(); } catch { this.fail(peer, 'socket'); }
       }
     }
+    this.games.tick(now);
     if (!this.dirty && !this.linksDirty) return;
     const motion = this.dirty, links = this.linksDirty;
     this.dirty = this.linksDirty = false;
@@ -433,7 +449,10 @@ export class CityRoom {
       const [id,name,color,,,,,,,hp,code] = p.row;
       return [id,name,color,0,9,0,0,0,-2,hp,code];
     });
-    const snapshot = players => JSON.stringify({op:'state', players});
+    // Match the order of the visible rows, including when a block hides a player.
+    // Old clients can ignore this extra field and continue reading 11 numbers.
+    const snapshot = players => JSON.stringify({op:'state', players,
+      looks:players.map(row => this.members.get(row[0])?.look ?? 2)});
     const all = motion && snapshot(rows);
     const linkRows = links && Array.from(this.members.values(), p => p.link);
     const linkText = (rows,train) => JSON.stringify({op:'links', rows, train});

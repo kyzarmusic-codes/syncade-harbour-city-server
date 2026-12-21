@@ -3,8 +3,10 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const {gzipSync} = require('node:zlib');
 const {WebSocketServer, WebSocket} = require('ws');
-const {CityRoom, CITY_LIMIT, LINKS_VERSION, MAX_FRAME, TICK_MS, originAllowed} = require('./city-room.js');
+const {MAX_FRAME, TICK_MS, originAllowed} = require('./city-room.js');
+const {CityPool, requestedRoom} = require('./city-pool.js');
 
 function createCityServer({
   gameFile = process.env.GAME_HTML || process.env.GAME_FILE || path.join(__dirname,'public','index.html'),
@@ -12,8 +14,10 @@ function createCityServer({
   origins = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean),
   onReport = event => console.warn(JSON.stringify({event:'city-report', ...event}))
 } = {}) {
-  const room = new CityRoom({onReport});
+  const pool = new CityPool({onReport});
   const game = fs.existsSync(gameFile) ? fs.readFileSync(gameFile) : null;
+  // Compress once at startup. A rush of new devices can share this buffer.
+  const packed = game && game.length > 1024 ? gzipSync(game, {level:6}) : null;
   const server = http.createServer({headersTimeout:10000, requestTimeout:15000}, (req,res) => {
     const route = req.url.split('?')[0];
     const reply = (status, type, data, extra={}) => {
@@ -25,27 +29,33 @@ function createCityServer({
     };
     const problem = (status,text,headers) => reply(status, 'text/plain; charset=utf-8', text, headers);
     if (req.method !== 'GET' && req.method !== 'HEAD') return problem(405,'GET only',{Allow:'GET, HEAD'});
-    if (route === '/health') return reply(200,'application/json',JSON.stringify(
-      {ok:true, players:room.size, limit:CITY_LIMIT, links:LINKS_VERSION}));
-    if (game && (route === '/' || route === '/index.html'))
-      return reply(200,'text/html; charset=utf-8',game);
+    if (route === '/health') return reply(200,'application/json',JSON.stringify(pool.health()));
+    if (game && (route === '/' || route === '/index.html')) {
+      const gzip = packed && (req.headers['accept-encoding'] || '').split(',').some(part => {
+        const [tag,quality] = part.trim().toLowerCase().split(/\s*;\s*q\s*=\s*/);
+        return tag === 'gzip' && (quality === undefined || Number(quality) > 0);
+      });
+      return reply(200,'text/html; charset=utf-8',gzip ? packed : game,
+        {'Vary':'Accept-Encoding', ...(gzip ? {'Content-Encoding':'gzip'} : {})});
+    }
     if (route === '/city') return problem(426,'WebSocket required',{Upgrade:'websocket'});
     problem(404,'Not found');
   });
   const sockets = new WebSocketServer({
     noServer:true, maxPayload:MAX_FRAME, perMessageDeflate:false, autoPong:false
   });
-  const timer = setInterval(() => room.tick(),TICK_MS);
+  const timer = setInterval(() => pool.tick(),TICK_MS);
   timer.unref();
   server.on('upgrade',(req,socket,head) => {
     function reject(status) {
       socket.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
     }
-    if (req.url !== '/city') return reject('404 Not Found');
+    const choice = requestedRoom(req.url);
+    if (choice === null) return reject('404 Not Found');
     if (!originAllowed(req.headers.origin,req.headers.host,origins,allowLan)) return reject('403 Forbidden');
     sockets.handleUpgrade(req,socket,head,ws => {
       ws.on('error',() => ws.terminate());
-      const peer = room.open({
+      const admission = pool.open(choice,{
         send(text) {
           if (ws.readyState !== WebSocket.OPEN) throw Error('Disconnected');
           ws.send(text);
@@ -59,7 +69,8 @@ function createCityServer({
           ws.once('close',() => clearTimeout(forced));
         }
       });
-      if (!peer) return;
+      if (!admission) return;
+      const {city:room, peer} = admission;
       ws.on('close',() => room.leave(peer));
       ws.on('message',(payload,binary) => room.message(peer,binary ? null : payload.toString('utf8')));
       ws.on('pong',() => room.pong(peer));

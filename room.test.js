@@ -27,6 +27,25 @@ function environment() {
   return {advance,reports,room,connect};
 }
 
+test('avatar packets only carry validated styles and respect player blocks',()=>{
+  const {advance,connect}=environment();
+  const a=connect(), b=connect(), c=connect();
+  a.send({op:'look',code:0});
+  b.send({op:'look',code:3071});
+  advance(125);
+  assert.deepEqual(c.received.at(-1).looks,[0,3071,2]);
+  a.send({op:'block',id:b.peer.id});
+  advance(125);
+  assert.deepEqual(a.received.at(-1).looks,[0,2]);
+  assert.deepEqual(b.received.at(-1).looks,[3071,2]);
+  assert.deepEqual(c.received.at(-1).looks,[0,3071,2]);
+  for(const packet of [{code:-1},{code:3072},{code:4.5},{code:'3'},{code:5,text:'unknown'}]){
+    const d=connect();
+    d.send({op:'look',...packet});
+    assert.equal(d.closed[0].why,'look');
+  }
+});
+
 test('joins must finish within eight seconds and idle players release their slot',()=>{
   const {advance,room,connect}=environment();
   const idle=connect(), online=connect(), silent=connect(false);

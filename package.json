@@ -1,14 +1,18 @@
 {
   "name": "live-outdoor-city",
-  "version": "1.1.0",
+  "version": "1.3.0",
   "private": true,
-  "description": "One Harbour City room for up to 30 Live Outdoor Simulator players",
+  "description": "Five Harbour City rooms for up to 30 Live Outdoor Simulator players each",
   "type": "module",
   "main": "server.cjs",
   "scripts": {
     "start": "node server.cjs",
-    "test": "node --test room.test.js links.test.js server.test.cjs"
+    "test": "node --test room.test.js links.test.js server.test.cjs games.test.js city-pool.test.js"
   },
-  "engines": { "node": ">=22.13" },
-  "dependencies": { "ws": "8.23.4" }
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "ws": "8.23.4"
+  }
 }
