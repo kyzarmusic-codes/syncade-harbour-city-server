@@ -39,7 +39,12 @@ test('avatar packets only carry validated styles and respect player blocks',()=>
   assert.deepEqual(a.received.at(-1).looks,[0,2]);
   assert.deepEqual(b.received.at(-1).looks,[3071,2]);
   assert.deepEqual(c.received.at(-1).looks,[0,3071,2]);
-  for(const packet of [{code:-1},{code:3072},{code:4.5},{code:'3'},{code:5,text:'unknown'}]){
+  b.send({op:'look',code:6143});
+  advance(125);
+  assert.equal(a.received.at(-1).styles,undefined);
+  assert.deepEqual(c.received.at(-1).styles,[0,6143,2]);
+  assert.deepEqual(c.received.at(-1).looks,[0,3071,2]);
+  for(const packet of [{code:-1},{code:6144},{code:4.5},{code:'3'},{code:5,text:'unknown'}]){
     const d=connect();
     d.send({op:'look',...packet});
     assert.equal(d.closed[0].why,'look');

@@ -24,7 +24,7 @@ export class CityPool {
     return {
       ok:true, players:rooms.reduce((sum,n) => sum + n, 0),
       limit:CITY_LIMIT, capacity:ROOM_COUNT * CITY_LIMIT, rooms,
-      links:LINKS_VERSION, sports:1
+      links:LINKS_VERSION, sports:1, version:'1.6.1', avatars:1, wardrobe:6144, caves:1, dining:1
     };
   }
 

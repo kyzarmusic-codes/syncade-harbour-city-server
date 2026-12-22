@@ -60,6 +60,105 @@ function reject(transport, reason) {
   close(transport, full ? 4001 : 4002, reason);
 }
 
+// Eight numbered tables per downtown counter. Reservations belong to one
+// city session. The client owns its bag, the room owns the shared bonus.
+const COUNTERS = [[-48,-76],[48,-76],[-48,84],[48,84]];
+const TABLES = 8, MEAL_PAUSE = 120000;
+class Dining {
+  constructor(room) {
+    this.room = room;
+    this.until = new Map();
+    this.serial = 0;
+    this.changed = false;
+  }
+  near(peer, key) {
+    const [x,z] = COUNTERS[Math.floor(key/TABLES)];
+    const r = peer.row;
+    return !peer.match && !peer.link.kind && !peer.link.seat &&
+      r[8] === -1 && r[9] > 0 && Math.abs(r[5]) <= 2 &&
+      Math.hypot(r[3]-x,r[4]-z) <= 10;
+  }
+  leave(peer) {
+    if (!peer.meal) return;
+    peer.meal = null;
+    this.changed = true;
+  }
+  check(peer) {
+    if (peer.meal && !this.near(peer,peer.meal.key)) this.leave(peer);
+  }
+  expire(now) {
+    for (const [key,end] of this.until) if (end <= now) {
+      this.until.delete(key);
+      for (const p of this.room.members.values()) {
+        if (p.meal?.key === key) p.meal = {key,ate:false,drank:false,rewarded:false};
+      }
+      this.changed = true;
+    }
+  }
+  command(peer, m) {
+    const error = reason => this.room.send(peer,JSON.stringify({op:'tableError',reason}));
+    const joining = m.act === 'join';
+    const simple = m.act === 'sync' || m.act === 'leave';
+    if ((!simple && !joining && m.act !== 'eat' && m.act !== 'drink') ||
+        count(m) !== (simple ? 2 : 4) ||
+        (!simple && (!integer(m.venue,COUNTERS.length-1) ||
+         !integer(m.number,TABLES) || !m.number))) return this.room.fail(peer,'dine');
+    peer.tableUpdates = true;
+    if (m.act === 'sync') { this.changed = true; return; }
+    if (m.act === 'leave') return this.leave(peer);
+    const key = m.venue*TABLES+m.number-1;
+    this.expire(peer.active);
+    const party = [];
+    for (const p of this.room.members.values()) {
+      this.check(p);
+      if (p.meal?.key === key) party.push(p);
+    }
+    if (!this.near(peer,key)) return error('distance');
+    if (joining) {
+      if (peer.meal?.key === key) return;
+      if (party.some(p=>peer.hidden.has(p.id))) return error('unavailable');
+      if (party.length >= 4) return error('full');
+      peer.meal = {key,ate:false,drank:false,rewarded:false};
+      this.changed = true;
+      return;
+    }
+    if (peer.meal?.key !== key) return error('seat');
+    const flag = m.act === 'eat' ? 'ate' : 'drank';
+    if (peer.meal[flag]) return;
+    peer.meal[flag] = true;
+    this.changed = true;
+    if (flag !== 'ate' || this.until.has(key) ||
+        party.length !== 4 || party.some(p=>!p.meal.ate)) return;
+    // A repeat tap, leaving and returning or an extra drink cannot pay twice.
+    this.until.set(key,peer.active + MEAL_PAUSE);
+    const receipt = JSON.stringify({op:'mealPaid',serial:++this.serial,venue:m.venue,number:m.number});
+    for (const p of party) p.meal.rewarded = true;
+    for (const p of party) this.room.send(p,receipt);
+  }
+  tick(now) {
+    this.expire(now);
+    for (const p of this.room.members.values()) this.check(p);
+    if (!this.changed) return;
+    this.changed = false;
+    const waits = Array.from(this.until,([key,until])=>[key,Math.max(0,until-now)]);
+    const seated = Array.from(this.room.members.values()).filter(p=>p.meal);
+    for (const p of this.room.members.values()) {
+      if (!p.tableUpdates) continue;
+      const key = p.meal?.key ?? -1, counts = Array(COUNTERS.length*TABLES).fill(0), people = [];
+      for (const q of seated) {
+        if (!q.meal || p.hidden.has(q.id)) continue;
+        counts[q.meal.key]++;
+        if (q.meal.key === key) people.push([q.id,q.row[1],q.meal.ate,q.meal.drank]);
+      }
+      const text = JSON.stringify({op:'tables',key,counts,people,waits,rewarded:!!p.meal?.rewarded});
+      if (text !== p.lastTables) {
+        p.lastTables = text;
+        this.room.send(p,text);
+      }
+    }
+  }
+}
+
 import {Games} from './games.js'
 export class CityRoom {
   constructor({now = Date.now, onReport = () => {}} = {}) {
@@ -69,8 +168,10 @@ export class CityRoom {
     this.members = new Map();
     this.nextId = 1;
     this.games = new Games(this);
+    this.dining = new Dining(this);
     this.dirty = false;
     this.linksDirty = false;
+    this.cavesDirty = false;
     this.train = 0;
   }
   get size() { return this.members.size; }
@@ -86,6 +187,8 @@ export class CityRoom {
       transport, id:0, opened:now, active:now, pinged:now,
       tokens:45, refill:now, said:-Infinity, reported:-Infinity,
       hidden:new Set(), last:'', lastLinks:'', look:2,
+      cave:null, lastCaves:'',
+      meal:null, tableUpdates:false, lastTables:'',
       asked:{seat:-Infinity,team:-Infinity}, rewarded:-Infinity, requests:{seat:null, team:null}
     };
     this.connections.add(peer);
@@ -95,9 +198,11 @@ export class CityRoom {
   leave(peer) {
     if (!this.connections.delete(peer) || !peer.id) return;
     this.games.leave(peer);
+    this.dining.leave(peer);
     this.retire(peer, 'seat');
     this.retire(peer, 'team');
     this.members.delete(peer.id);
+    if (peer.cave?.plot) this.cavesDirty = true;
     for (const other of this.members.values()) other.hidden.delete(peer.id);
     this.dirty = this.linksDirty = true;
   }
@@ -297,6 +402,32 @@ export class CityRoom {
     peer.lastLinks = '';
   }
 
+  // Cave and forest reservations are independent. A zero plot on first
+  // contact subscribes a new client without reserving a site. A disconnect
+  // releases the reservation, while its local blueprint remains on device.
+  cave(peer, m) {
+    if (count(m) !== 3 || !integer(m.plot,CITY_LIMIT) || !integer(m.home,2) ||
+        (!m.plot && m.home)) return this.fail(peer,'cave');
+    let plot = m.plot;
+    if (plot) {
+      const taken = new Set();
+      for (const other of this.members.values())
+        if (other !== peer && other.cave?.plot) taken.add(other.cave.plot);
+      // Reserve the fallback atomically. Two reconnecting clients can never
+      // race to accept the same suggested lot, even after mutual blocking.
+      if (taken.has(plot)) {
+        plot = peer.cave?.plot || 1;
+        while (taken.has(plot)) plot++;
+      }
+    }
+    if (peer.cave?.plot !== plot || peer.cave.home !== m.home) {
+      peer.cave = {plot, home:m.home};
+      this.cavesDirty = true;
+    }
+    if (plot !== m.plot)
+      this.send(peer,JSON.stringify({op:'caveMoved',requested:m.plot,plot,home:m.home}));
+  }
+
   assist(peer, m) {
     if (count(m) !== 1) return this.fail(peer,'assist');
     if (!peer.link.team) return this.notice(peer,'unavailable');
@@ -343,13 +474,13 @@ export class CityRoom {
       this.members.set(peer.id, peer);
       this.dirty = this.linksDirty = true;
       this.send(peer, JSON.stringify({op:'welcome', id:peer.id, name, color:m.color,
-        seed:CITY_SEED, limit:CITY_LIMIT, links:LINKS_VERSION, sports:1, avatars:1}));
+        seed:CITY_SEED, limit:CITY_LIMIT, links:LINKS_VERSION, sports:1, avatars:1, wardrobe:6144, caves:1, dining:1}));
       return;
     }
     switch (m.op) {
-      // 8 tones x 6 cuts x 8 hair colours x 2 builds x 4 outfits.
+      // 8 tones x 6 cuts x 8 hair colours x 2 builds x 8 outfits.
       case 'look':
-        if (count(m) !== 2 || !integer(m.code,3071)) return this.fail(peer,'look');
+        if (count(m) !== 2 || !integer(m.code,6143)) return this.fail(peer,'look');
         if (peer.look !== m.code) {
           peer.look = m.code;
           this.dirty = true;
@@ -361,6 +492,8 @@ export class CityRoom {
       case 'answer': return this.answer(peer,m);
       case 'detach': return this.release(peer,m);
       case 'plot': return this.plot(peer,m);
+      case 'cave': return this.cave(peer,m);
+      case 'dine': return this.dining.command(peer,m);
       case 'assist': return this.assist(peer,m);
       case 'finish': return this.finish(peer,m);
       case 'move': {
@@ -368,6 +501,7 @@ export class CityRoom {
         if (!move) return this.fail(peer, 'move');
         if (move.some((n,i) => n !== peer.row[i+3])) {
           for (let i=0; i<move.length; ++i) peer.row[i+3] = move[i];
+          this.dining.check(peer);
           this.dirty = true;
         }
         return;
@@ -391,6 +525,9 @@ export class CityRoom {
           if(peer.match&&peer.match===target.match)this.games.leave(peer,true);
           peer.hidden.add(target.id);
           target.hidden.add(peer.id);
+          if (peer.meal && peer.meal.key === target.meal?.key) this.dining.leave(peer);
+          this.dining.changed = true;
+          this.cavesDirty = true;
           for (const mode of ['seat','team']) {
             if (peer.link[mode] === target.id) this.detach(peer,mode);
             if (target.link[mode] === peer.id) this.detach(target,mode);
@@ -439,9 +576,12 @@ export class CityRoom {
       }
     }
     this.games.tick(now);
-    if (!this.dirty && !this.linksDirty) return;
+    this.dining.tick(now);
+    if (!this.dirty && !this.linksDirty && !this.cavesDirty) return;
     const motion = this.dirty, links = this.linksDirty;
-    this.dirty = this.linksDirty = false;
+    const lots = this.cavesDirty && Array.from(this.members.values())
+      .filter(p=>p.cave?.plot).map(p=>[p.id,p.cave.plot,p.cave.home]);
+    this.dirty = this.linksDirty = this.cavesDirty = false;
     // Preserve the original 11-number state row. Guests travel inside their
     // driver's vehicle and never materialise as a second colliding vehicle.
     const rows = motion && Array.from(this.members.values(), p => {
@@ -451,13 +591,27 @@ export class CityRoom {
     });
     // Match the order of the visible rows, including when a block hides a player.
     // Old clients can ignore this extra field and continue reading 11 numbers.
-    const snapshot = players => JSON.stringify({op:'state', players,
-      looks:players.map(row => this.members.get(row[0])?.look ?? 2)});
+    const snapshot = players => {
+      // Keep the legacy array valid on older clients and only add the
+      // expanded palette when someone visible is wearing one of the new looks.
+      const styles=players.map(row => this.members.get(row[0])?.look ?? 2);
+      const extended=styles.some(code=>code>=3072);
+      return JSON.stringify({op:'state',players,looks:extended?styles.map(code=>code%3072):styles,
+        styles:extended?styles:undefined});
+    };
     const all = motion && snapshot(rows);
     const linkRows = links && Array.from(this.members.values(), p => p.link);
     const linkText = (rows,train) => JSON.stringify({op:'links', rows, train});
     const shared = links && linkText(linkRows,this.train);
     for (const peer of this.members.values()) {
+      if (lots && peer.cave) {
+        const rows = lots.filter(([id])=>id !== peer.id && !peer.hidden.has(id));
+        const text = JSON.stringify({op:'caves',rows});
+        if (peer.lastCaves !== text) {
+          peer.lastCaves = text;
+          this.send(peer,text);
+        }
+      }
       if (links) {
         let text = shared;
         if (peer.hidden.size) {

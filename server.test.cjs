@@ -94,7 +94,7 @@ test('only the game and public occupancy are served', async t => {
     assert.equal(response.status, 404)
     assert.ok(!(await response.text()).includes(expected))
   }
-  assert.deepEqual(await health(), { ok: true, players: 0, limit: 30, capacity: 150, rooms: [0,0,0,0,0], links: 1, sports: 1 })
+  assert.deepEqual(await health(), { ok: true, players: 0, limit: 30, capacity: 150, rooms: [0,0,0,0,0], links: 1, sports: 1, version: '1.6.1', avatars: 1, wardrobe: 6144, caves: 1, dining: 1 })
 })
 
 test('untrusted origins and extra profile fields cannot enter the city', async t => {
